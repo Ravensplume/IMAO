@@ -1,5 +1,6 @@
 #include "DrawDirection.h"
 #include "DirectionGlyph.h"
+#include "SphereGlyph.h"
 #include "../../Coordinate/CameraHeading.h"
 #include "../../Runtime/StructuredLogger.h"
 #include "../../Runtime/VisualPitch.h"
@@ -20,12 +21,44 @@ struct ImGuiPainter {
     void Line(Point a, Point b, unsigned rgb, int alpha, float width) {
         draw->AddLine({a.x,a.y},{b.x,b.y},Color(rgb,alpha),width);
     }
+    template<size_t N>
+    void Path(const std::array<Point,N>& points,unsigned rgb,int alpha,float width) {
+        std::array<ImVec2,N> line;
+        for (size_t i=0;i<N;++i) line[i]={points[i].x,points[i].y};
+        draw->AddPolyline(line.data(),static_cast<int>(N),Color(rgb,alpha),0,width);
+    }
     void Triangle(Point a, Point b, Point c, unsigned rgb, int alpha) {
         // Shared internal edges are opaque, only the silhouette needs an AA stroke.
         const auto flags = draw->Flags;
         draw->Flags &= ~ImDrawListFlags_AntiAliasedFill;
         draw->AddTriangleFilled({a.x,a.y},{b.x,b.y},{c.x,c.y},Color(rgb,alpha));
         draw->Flags = flags;
+    }
+    void Disc(Point center,float radius,unsigned rgb,int alpha) {
+        draw->AddCircleFilled({center.x,center.y},radius,Color(rgb,alpha));
+    }
+    void Rim(Point center,float radius,unsigned rgb,int alpha,float width) {
+        draw->AddCircle({center.x,center.y},radius,Color(rgb,alpha),0,width);
+    }
+    void Caption(Point c,const std::string& text,float scale,unsigned rgb,float opacity) {
+        auto font=OverlayTextFont::For(text.c_str());
+        const float width=font->CalcTextSizeA(14*scale,FLT_MAX,0,text.c_str()).x;
+        const float size=14*scale*std::min(1.f,168*scale/std::max(1.f,width));
+        const auto extent=font->CalcTextSizeA(size,FLT_MAX,0,text.c_str());
+        const ImVec2 pos{std::round(c.x-extent.x*.5f),std::round(c.y-extent.y*.5f)};
+        draw->AddRectFilled({pos.x-8*scale,c.y-11*scale},
+            {pos.x+extent.x+8*scale,c.y+11*scale},Color(0x0a111d,int(200*opacity)),11*scale);
+        draw->AddText(font,size,pos,Color(rgb,int(255*opacity)),text.c_str());
+    }
+    void Readout(Point c,const std::string& text,float size,unsigned rgb,float maxWidth,float opacity) {
+        const auto font=OverlayTextFont::For(text.c_str());
+        const auto bounds=font->CalcTextSizeA(size,FLT_MAX,0,text.c_str());
+        const float fit=std::min(1.f,maxWidth/std::max(1.f,bounds.x));
+        const ImVec2 pos{std::round(c.x-.5f*bounds.x*fit),std::round(c.y-.5f*bounds.y*fit)};
+        const float d=std::max(1.f,std::round(size*.055f));
+        for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x)
+            if (x||y) draw->AddText(font,size*fit,{pos.x+d*x,pos.y+d*y},Color(0x080b0f,int(225*opacity)),text.c_str());
+        draw->AddText(font,size*fit,pos,Color(rgb,int(255*opacity)),text.c_str());
     }
     float LabelWidth(int meters, float scale) const {
         const auto text=std::to_string(meters)+"m";
@@ -76,7 +109,7 @@ bool Indicator::Draw(const OverlayFrame& frame, const CapturedFrame& capture, co
         heading.reset();
         lastAnchor.reset();
         cameraFrame=0;
-        anchorAt=arrowAt={};
+        anchorAt=arrowAt=fadeAt={};
     }
     if (cameraFrame!=capture.frameId) {
         cameraFrame=capture.frameId;
@@ -189,6 +222,24 @@ bool Indicator::Draw(const OverlayFrame& frame, const CapturedFrame& capture, co
         }
         lastAnchor.reset();
     }
+    if (mode == Mode::Sphere) {
+        auto azimuth=heading;
+        if (camera && (camera->bearing.conflict || !heading))
+            azimuth=usable ? std::optional<double>(bearing.angle) : std::nullopt;
+        auto sphere=Attitude::Resolve(east,south,azimuth,direction.target,z);
+        if (!sphere) { arrowAt=fadeAt={}; return false; }
+        if (sphere->bearing && arrowAt!=Clock::time_point{})
+            sphere->angles=Ease(previous,sphere->angles,std::chrono::duration<double>(now-arrowAt).count());
+        previous=sphere->angles;
+        arrowAt=sphere->bearing ? now : Clock::time_point{};
+        const auto mix=verticalFade.Update(*sphere,fadeAt==Clock::time_point{} ?
+            -1. : std::chrono::duration<double>(now-fadeAt).count());
+        fadeAt=now;
+        Attitude::Paint(painter,layout,*sphere,
+            camera ? std::optional<double>(camera->pitch) : std::nullopt,mix);
+        return false; // The return value counts only world anchors.
+    }
+    fadeAt={};
     if (!ShowArrow(mode,visible)) {
         arrowAt={};
         return visible;

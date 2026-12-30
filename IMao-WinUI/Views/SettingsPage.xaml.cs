@@ -844,6 +844,7 @@ public sealed partial class SettingsPage : Page
             2 => UiText.Get("只显示场景锚点，无法定位时不显示提示。"),
             3 => UiText.Get("保留箭头，能定位时同时显示锚点。"),
             4 => UiText.Get("优先显示锚点，锚点不可见时改为箭头。"),
+            5 => UiText.Get("白色箭尖朝向你时，目标在身后。水平距离小于 5 米且目标接近正上方或正下方时，双箭头提示上下方向。"),
             _ => UiText.Get("不显示箭头或锚点，地图上的路线保持不变。")
         };
         AutomaticReplan.IsOn = value.AutoReplanEnabled;

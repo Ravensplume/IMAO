@@ -271,7 +271,7 @@ public sealed partial class CoreHostService : ObservableObject, IAsyncDisposable
         session.Process.StartInfo.ArgumentList.Add("--pipe");
         session.Process.StartInfo.Environment["IMAO_OCR_PROFILE"] = DesiredOcrProfile;
         // Process-wide OpenCV thread tuning is only safe before the host starts its workers.
-        if (Configuration.DirectionMode is 2 or 3 or 4)
+        if (Configuration.DirectionMode is 2 or 3 or 4 or 5)
             session.Process.StartInfo.Environment["IMAO_ANCHOR_WORKER"] = "1";
         else
             session.Process.StartInfo.Environment.Remove("IMAO_ANCHOR_WORKER");

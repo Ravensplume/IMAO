@@ -150,8 +150,9 @@ RECT MiniOverlayClientRect(const RECT& gameClient, bool withStatusBar, bool navi
         // Reserve a stable envelope through camera/OCR dropouts; resizing the
         // swap chain on every heading or label change would cause hitching.
         const auto hud = DirectionHud::Place(gameClient.right, gameClient.bottom);
-        right = std::max<double>(right, hud.center.x + 64*hud.scale);
-        bottom = std::max<double>(bottom, hud.center.y + 76*hud.scale);
+        // Allow the single-line vertical caption up to 184 scaled pixels.
+        right = std::max<double>(right, hud.center.x + 96*hud.scale);
+        bottom = std::max<double>(bottom, hud.center.y + 98*hud.scale);
     }
     if (withStatusBar) {
         const RECT bar = RuntimeStatusBar::ReservedBounds();
@@ -603,6 +604,7 @@ int ImGuiOverWindows::start()
             direction={};
             directionClient=clientSize;
             anchorReadout.Stop();
+            anchorVision.Update(std::nullopt,nullptr,std::nullopt,0,0);
             anchorLastSeen={};
             previousMode=directionMode;
         }
@@ -610,12 +612,20 @@ int ImGuiOverWindows::start()
         std::optional<DirectionHud::CameraView> anchorView;
         auto directionPlayer=markerFrame ? markerFrame->direction.player : std::nullopt;
         DirectionHud::AnchorDrawTrace trace;
-        const bool anchorGameplay=DirectionHud::UsesAnchor(directionMode) && foreground==h_window && markerFrame && markerFrame->focused &&
+        const bool sphereMode=directionMode==DirectionHud::Mode::Sphere;
+        const bool visionGameplay=(DirectionHud::UsesAnchor(directionMode) || sphereMode) &&
+            foreground==h_window && markerFrame && markerFrame->focused &&
             !markerFrame->mapVisible && markerFrame->minimapVisible && markerFrame->playerScene>0 &&
             DirectionHud::Vision::CanTrackViewport(clientSize,markerFrame->geometryRevision,GameCaptureTarget::Revision()) &&
             markerFrame->clientRect.right==clientSize.width && markerFrame->clientRect.bottom==clientSize.height;
-        const auto cameraInput=anchorMouse.Update(anchorGameplay,markerFrame?markerFrame->playerScene:0,
+        const bool anchorGameplay=visionGameplay && !sphereMode;
+        auto cameraInput=anchorMouse.Update(anchorGameplay,markerFrame?markerFrame->playerScene:0,
             markerFrame && !markerFrame->direction.itemId.empty() && markerFrame->direction.target.match==MarkerElevation::Match::Near);
+        // In sphere mode only feed the vision tracker. Do not register an
+        // input sink, start anchor OCR, or switch to a full-screen overlay.
+        if (sphereMode && visionGameplay && markerFrame->Fresh() &&
+            !markerFrame->direction.itemId.empty() && markerFrame->direction.target.Usable())
+            cameraInput=DirectionHud::CameraInput{};
         if (!anchorGameplay || markerFrame->direction.itemId.empty()) {
             if (anchorTick.time_since_epoch().count()) direction={};
             anchorTick=anchorCapture=anchorLastSeen={};

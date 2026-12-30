@@ -1,6 +1,7 @@
 #pragma once
 #include "../../Runtime/FrameState.h"
 #include "../../Runtime/DirectionMode.h"
+#include "../../Runtime/SphereCue.h"
 #include "../../Runtime/SpatialAnchor.h"
 #include "../../Runtime/AnchorMotion.h"
 
@@ -18,6 +19,8 @@ private:
     Clock::time_point cameraAt{}, anchorAt{}, arrowAt{};
     std::optional<double> heading;
     Cue previous{};
+    Attitude::VerticalFade verticalFade;
+    Clock::time_point fadeAt{};
     std::optional<cv::Point2d> lastAnchor;
     AnchorPositionGuard guard;
     AnchorMotion movement;

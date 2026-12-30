@@ -85,8 +85,8 @@ public partial class App : Application
                     {
                         experiments.ApplySettingsCategory("experimental");
                         var modes = (ComboBox)page.FindName("DirectionModeBox");
-                        Check(modes.SelectedIndex == 0 && modes.Items.Count == 5, "Navigation cues default to off");
-                        foreach (var mode in new[] { 1, 2, 3, 4, 0 })
+                        Check(modes.SelectedIndex == 0 && modes.Items.Count == 6, "Navigation cues default to off");
+                        foreach (var mode in new[] { 1, 2, 3, 4, 5, 0 })
                         {
                             modes.SelectedIndex = mode;
                             await Task.Delay(60);

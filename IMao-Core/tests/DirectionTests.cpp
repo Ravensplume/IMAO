@@ -9,6 +9,10 @@
 #endif
 #include "Coordinate/CameraHeading.h"
 #include "ImguiDraw/Routes/DirectionGlyph.h"
+#include "ImguiDraw/Routes/SphereGlyph.h"
+#include "CompassV5Reference.h"
+#include "VerticalV16Reference.h"
+#include "FloatingV12Reference.h"
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <iostream>
@@ -40,13 +44,527 @@ static void CheckDirectionModes() {
     struct Case { Mode mode; bool projection, withAnchor, withoutAnchor; };
     for (auto c : { Case{Mode::Off,false,false,false}, Case{Mode::Arrow,false,true,true},
                     Case{Mode::Anchor,true,false,false}, Case{Mode::Both,true,true,true},
-                    Case{Mode::Hybrid,true,false,true} }) {
+                    Case{Mode::Hybrid,true,false,true}, Case{Mode::Sphere,false,false,false} }) {
         SetMode(c.mode);
         Check(CurrentMode()==c.mode && UsesAnchor(c.mode)==c.projection &&
               ShowArrow(c.mode,true)==c.withAnchor && ShowArrow(c.mode,false)==c.withoutAnchor,
               "anchor and arrow visibility");
     }
     SetMode(Mode::Off);
+}
+
+struct DartProbe {
+    int faces=0;
+    float minX=0,maxX=0,minY=0,maxY=0;
+    void Sample(Point p) {
+        Check(std::isfinite(p.x) && std::isfinite(p.y) &&
+              std::hypot(p.x,p.y)<CompassView::radius,"dart stays inside ring");
+        minX=std::min(minX,p.x); maxX=std::max(maxX,p.x);
+        minY=std::min(minY,p.y); maxY=std::max(maxY,p.y);
+    }
+    void Triangle(Point a,Point b,Point c,unsigned,int) {
+        Sample(a); Sample(b); Sample(c); ++faces;
+    }
+    void Line(Point a,Point b,unsigned,int,float) { Sample(a); Sample(b); }
+};
+
+static void CheckDart() {
+    for (int yaw=-180; yaw<=180; yaw+=5) for (int pitch=-90; pitch<=90; pitch+=5) {
+        const CompassView view(Cue{yaw*rad,pitch*rad});
+        const auto center=view(0,0,0), az=view.Azimuth();
+        Check(center.x==0 && center.y==0,"3D arrow has a fixed center pivot");
+        Check(std::abs(std::hypot(az.x,az.y)-CompassView::radius)<.001 &&
+              std::abs(az.y+CompassView::radius*std::cos(yaw*rad))<.001,
+              "rim bearing independent of pitch");
+        DartProbe probe;
+        Compass::DrawDart(probe,{{0,0},1},view,Compass::Colors(SphereCue{}));
+        Check(probe.faces>=2 && std::max(probe.maxX-probe.minX,probe.maxY-probe.minY)>36,
+              "visible solid at all headings including end-on");
+    }
+    const CompassView right(Cue{90*rad,0}), down(Cue{90*rad,-60*rad});
+    Check(ProjectSphere(right).tip.x>46 && ProjectSphere(down).tip.y>30 && ProjectSphere(down).tip.x<26,
+          "pitch turns the nose down and foreshortens the arrow");
+    Check(right(29,-33,1).x<0 && right(-29,-33,1).x<0,"both wings behind pivot");
+}
+
+static void CheckDartVisibility() {
+    double shortest=CompassView::length, largestStep=0;
+    for (int pitch=-89;pitch<=89;++pitch) {
+        std::optional<Point> previous;
+        for (int yaw=-180;yaw<=180;++yaw) {
+            const CompassView raw(Cue{yaw*rad,pitch*rad});
+            const auto display=raw.Readable();
+            const auto nose=ProjectSphere(display).tip;
+            const auto az=raw.Azimuth();
+            const auto pointer=Compass::Bearing(display,1.f);
+            Check(std::abs(pointer.tip.x*az.y-pointer.tip.y*az.x)<.001f &&
+                  pointer.tip.x*az.x+pointer.tip.y*az.y>0, "bearing stays on true azimuth");
+            Check(std::isfinite(nose.x) && std::isfinite(nose.y),"finite dial projection");
+            shortest=std::min(shortest,double(std::hypot(nose.x,nose.y)));
+            if (previous) largestStep=std::max(largestStep,
+                double(std::hypot(nose.x-previous->x,nose.y-previous->y)));
+            previous=nose;
+            if (pitch%5==0 && yaw%5==0) {
+                DartProbe probe;
+                Compass::DrawDart(probe,{{0,0},1},display,Compass::Colors(SphereCue{}));
+                Check(probe.faces>=2,"solid display even looking into nose");
+            }
+        }
+    }
+    std::cout<<"Dart display: minimum tip radius="<<shortest<<" maximum one-degree step="<<largestStep<<'\n';
+    Check(shortest>18 && largestStep<3,"visible tip and continuous yaw sweep");
+    for (double yaw:{0.,180.}) {
+        const auto view=CompassView(Cue{yaw*rad,(yaw==0 ? -38 : 38)*rad}).Readable();
+        const auto nose=ProjectSphere(view).tip;
+        Check(nose.y*view.cy < -20,"end-on tip still shows front versus back");
+    }
+}
+
+// Count distinct shapes in the finished overlay, even when colors and ranges match.
+struct CompassProbe {
+    int rear=0, bands=0, levels=0, faces=0;
+    float landingY=0;
+    std::string label;
+    void Line(Point,Point,unsigned,int,float) {}
+    void Disc(Point,float,unsigned,int) {}
+    void Rim(Point,float,unsigned,int,float) {}
+    void Triangle(Point,Point,Point,unsigned,int) { ++faces; }
+    void Caption(Point,const std::string& text,float,unsigned) { label=text; }
+    template<size_t N>
+    void Path(const std::array<Point,N>& points,unsigned,int,float) {
+        if constexpr (N==19) ++rear;
+        if constexpr (N==25) ++bands;
+        if constexpr (N==21) { ++levels; landingY=points.front().y; }
+        for (auto p:points) Check(std::isfinite(p.x) && std::isfinite(p.y),"finite compass path");
+    }
+};
+static void CheckRearAndVertical() {
+    const auto paint=[](const SphereCue& cue) {
+        CompassProbe p;
+        PaintSphere(p,{{0,0},1},cue);
+        return p;
+    };
+    for (int side:{-1,1}) {
+        const auto behind=ResolveSphere(0,80,0,{side*6000,Q::Near},0).value();
+        auto rear=paint(behind);
+        Check(rear.rear==1 && rear.bands>0 && !rear.levels,"rear bearing and turn badge");
+        for (int heading=0;heading<360;heading++) {
+            const auto stacked=ResolveSphere(0,0,heading,{side*10000,Q::Near},0).value();
+            auto vertical=paint(stacked);
+            Check(behind.Distance()==stacked.Distance() && rear.label!=vertical.label &&
+                  !vertical.bands && !vertical.rear && vertical.levels==2 &&
+                  side*vertical.landingY<0 && vertical.faces==8,
+                  "vertical cue has distinct silhouette independent of camera yaw");
+        }
+    }
+    for (int heading:{-180,-179,179,180})
+        Check(paint(ResolveSphere(0,-100,heading,{0,Q::Near},0).value()).rear==1,"wrap at rear");
+    auto front=paint(ResolveSphere(0,-80,0,{-6000,Q::Near},0).value());
+    Check(front.bands>0 && !front.rear && !front.levels,"no turn badge in front");
+    auto lost=paint(ResolveSphere(0,0,0,{},{}).value());
+    Check(!lost.faces && !lost.rear && !lost.levels && !lost.bands,"no invented altitude");
+}
+
+static void CheckFlightView() {
+    // Front/back must not invert the sign of elevation. The yaw indicator
+    // remains in world space even when the central arrow is pointing up.
+    for (int yaw=-180;yaw<=180;++yaw) for (int height:{-300,-78,-3,0,3,78,300}) {
+        const auto cue=ResolveSphere(0,-100,-yaw,{height*100,Q::Near},0).value();
+        const auto view=Compass::FlightView(cue);
+        const auto tip=ProjectSphere(view).tip;
+        const auto bearing=Compass::Bearing(CompassView(cue.angles),1.f).tip;
+        Check(std::abs(bearing.x-60*std::sin(yaw*rad))<.001 &&
+              std::abs(bearing.y+60*std::cos(yaw*rad))<.001,"independent horizontal bearing");
+        Check(std::isfinite(tip.x) && std::isfinite(tip.y),"finite flight view");
+        if (height>0) Check(tip.y<-20,"higher targets always tilt up, including behind");
+        if (height<0) Check(tip.y>20,"lower targets always tilt down, including ahead");
+        if (std::abs(std::sin(yaw*rad))>.01)
+            Check(tip.x*std::sin(yaw*rad)>0,"flight view preserves left and right");
+        DartProbe shape;
+        Compass::DrawDart(shape,{{0,0},1},view,Compass::Colors(cue));
+        Check(shape.faces>=2,"visible flight view");
+    }
+    const auto project=[](int dz) {
+        const auto cue=ResolveSphere(0,100,0,{dz*100,Q::Near},0).value();
+        return ProjectSphere(Compass::FlightView(cue)).tip.y;
+    };
+    Check(project(78)<-35 && project(0)>0 && project(0)<30 && project(-78)>35,
+          "rear above, level and below retain different silhouettes");
+}
+
+struct ArrowProbe : DartProbe {
+    int stamps=0, whiteNoseFaces=0;
+    float whiteArea=0;
+    Point nose{};
+    void Disc(Point,float,unsigned,int) { ++stamps; }
+    void Rim(Point,float,unsigned,int,float) { ++stamps; }
+    void Triangle(Point a,Point b,Point c,unsigned color,int alpha) {
+        if (a.x==nose.x && a.y==nose.y && color==0xffffff && alpha==255) {
+            ++whiteNoseFaces;
+            whiteArea+=std::abs(Compass::Area(a,b,c));
+        }
+        DartProbe::Triangle(a,b,c,color,alpha);
+    }
+};
+
+static void CheckArrowBearing() {
+    static_assert(Compass::bladeBase[0].y==0 && Compass::bladeBase[1].y==0);
+    static_assert(Compass::bladeBase[2].y<0 && Compass::bladeBase[3].y<0);
+    // Exercise the reported ambiguity: in V5 both high targets pointed up.
+    const auto rear=ResolveSphere(0,100,0,{7800,Q::Near},0).value();
+    const auto front=ResolveSphere(0,-100,0,{7800,Q::Near},0).value();
+    Check(ProjectSphere(Compass::FlightView(rear)).tip.y<0 &&
+          ProjectSphere(Compass::FlightView(front)).tip.y<0,"V5 ambiguity reproduced");
+    for (int pitch=-89;pitch<=89;++pitch) {
+        std::optional<Point> prev;
+        for (int yaw=-180;yaw<=180;++yaw) {
+            SphereCue cue{};
+            cue.angles={yaw*rad,pitch*rad,(pitch>0)-(pitch<0)};
+            cue.trusted=cue.bearing=true;
+            cue.deltaZ=double(pitch);
+            const CompassView camera(cue.angles);
+            const Compass::ArrowPose pose(camera);
+            const auto tip=pose.project(0,48,0), heel=pose.project(0,-37,0);
+            const auto along=[&](Point p) { return p.x*std::sin(yaw*rad)-p.y*std::cos(yaw*rad); };
+            Check(along(tip)>23 && along(heel)<-18 &&
+                  std::abs(tip.x*std::cos(yaw*rad)+tip.y*std::sin(yaw*rad))<.001,
+                  "nose follows horizontal direction at every height");
+            if (prev) Check(std::hypot(prev->x-tip.x,prev->y-tip.y)<1.5,"continuous full rotation");
+            prev=tip;
+            ArrowProbe shape;
+            shape.nose=tip;
+            Compass::DrawArrow(shape,{{0,0},1},pose,Compass::Colors(cue));
+            Check(shape.faces>=12 && shape.stamps==0,"plain shaft at every elevation");
+            Check(shape.whiteNoseFaces>=2,"white arrowhead across elevation palettes");
+            // Measure all visible surfaces, including the thin underside.
+            float headArea=0, width=0, stem=0;
+            auto across=[&](Point p){return std::abs(p.x*camera.cy+p.y*camera.sy);};
+            for (int i=0;i<4;++i) {
+                const auto a=Compass::bladeBase[i], b=Compass::bladeBase[(i+1)%4];
+                const auto q=pose.project(a.x,Compass::shoulderY,a.y);
+                const auto corner=Compass::shaftBase[i];
+                width=std::max(width,across(q));
+                stem=std::max(stem,across(pose.project(corner.x,Compass::shoulderY,corner.y)));
+                headArea+=std::max(0.f,Compass::Area(tip,q,pose.project(b.x,Compass::shoulderY,b.y)));
+                Check(along(tip)>along(q)+10,"apex always ahead of the whole base");
+            }
+            Check(width>1.6f*stem,"blade stays wider than stem after roll");
+            const auto gold=Compass::Colors(cue);
+            Check(gold.mid==0xffb437 && gold.rim==0xffd273,"constant gold at every height");
+            Check(shape.whiteArea>.10f*headArea && shape.whiteArea<.11f*headArea,
+                  "only the small nose cap is white");
+        }
+    }
+    const auto unknown=ResolveSphere(0,80,0,{},{}).value();
+    ArrowProbe fallback;
+    Compass::DrawArrow(fallback,{{0,0},1},Compass::ArrowPose(CompassView(unknown.angles)),
+                       Compass::Colors(unknown));
+    Check(fallback.faces && !fallback.stamps,"no false level mark without height");
+    for (int side:{-1,1}) {
+        const auto high=ResolveSphere(side*100,0,0,{7800,Q::Near},0).value();
+        const auto low=ResolveSphere(side*100,0,0,{-7800,Q::Near},0).value();
+        Check(SphereReadout(high,0).find(side<0?DisplayLanguage::Choose("左上方","Left / above"):
+              DisplayLanguage::Choose("右上方","Right / above"))==0,"raised side target");
+        Check(SphereReadout(low,0).find(side<0?DisplayLanguage::Choose("左下方","Left / below"):
+              DisplayLanguage::Choose("右下方","Right / below"))==0,"lowered side target");
+    }
+    std::cout<<"V10: 64619 angles checked, flat gold blade, white apex and rectangular stem\n";
+}
+
+struct FloatProbe : DartProbe {
+    int rows=0;
+    Point tip{};
+    bool white=false;
+    void Disc(Point center,float r,unsigned,int) {
+        Check(r<=2,"only small outline joins, no dial"); Sample(center);
+    }
+    void Readout(Point p,const std::string& label,float size,unsigned,float width) {
+        Check(!label.empty() && width<=120 && p.y+size<=75,"floating labels fit overlay");
+        if (rows==0) Check(p.y-size*.5f-maxY>3,"clearance below tip");
+        ++rows;
+    }
+    void Triangle(Point a,Point b,Point c,unsigned color,int alpha) {
+        if (color==0xffffff) { tip=a; white=true; }
+        DartProbe::Triangle(a,b,c,color,alpha);
+    }
+};
+static void CheckFloatingArrow() {
+    for(int yaw=-180;yaw<=180;++yaw) for(int height:{-80,0,80}) {
+        auto cue=ResolveSphere(0,-60,-yaw,{height*100,Q::Near},0).value();
+        FloatProbe p;
+        Floating::Paint(p,{{0,0},1},cue);
+        const double x=std::sin(yaw*rad),y=-.79*std::cos(yaw*rad);
+        Check(p.white && std::abs(p.tip.x-42*x)<.001 && std::abs(p.tip.y-(42*y-1.839))<.001,
+              "white tip points horizontally regardless of height");
+        Check(p.maxX-p.minX>=45 && p.maxY-p.minY>=40 && p.maxY<35,"legible floating silhouette");
+        Check(p.rows==(height||std::cos(yaw*rad)<-.15 ? 2:1),"height or rear hint");
+        const auto label=Floating::Describe(cue);
+        Check(label.distance==(height?"100 m":"60 m"),"range stays visible");
+        if(height) Check(label.detail.find("80 m")!=std::string::npos,"signed altitude text");
+    }
+    for(int sign:{-1,1}) {
+        FloatProbe p;
+        Floating::Paint(p,{{0,0},1},*ResolveSphere(0,0,{}, {sign*6000,Q::Near},0));
+        Check(p.rows==2 && p.faces==8 && !p.white,"vertical only, no invented yaw");
+    }
+    auto approx=ResolveSphere(30,40,0,{9900,Q::Approximate},0).value();
+    const auto text=Floating::Describe(approx);
+    Check(text.distance.find("50 m")!=std::string::npos && text.detail.find("99")==std::string::npos,
+          "horizontal fallback for uncertain height");
+    FloatProbe lost;
+    Floating::Paint(lost,{{0,0},1},*ResolveSphere(0,100,{}, {},{}));
+    Check(lost.rows && !lost.faces,"missing heading clears arrow but preserves range");
+    std::cout<<"Floating arrow: 1083 bearing and elevation combinations plus fallback cases checked\n";
+}
+
+struct AttitudeProbe {
+    int caps=0, wraps=0, faces=0, texts=0;
+    void vertex(Point v) {
+        Check(std::isfinite(v.x) && std::isfinite(v.y) && std::hypot(v.x,v.y)<60,
+              "projected vector inside instrument");
+    }
+    void Line(Point a,Point b,unsigned,int,float) { vertex(a); vertex(b); }
+    void Triangle(Point a,Point b,Point c,unsigned rgb,int) {
+        vertex(a); vertex(b); vertex(c); ++faces;
+        // V12 has pale gold bevels too. Count the white tip itself.
+        if (rgb==0xffffff) ++caps;
+        if (rgb==0xbccad2) ++wraps;
+    }
+    void Disc(Point,float,unsigned,int) {}
+    void Rim(Point,float,unsigned,int,float) {}
+    template<size_t N>
+    void Path(const std::array<Point,N>& pts,unsigned,int,float) {
+        for(auto pt:pts) vertex(pt);
+    }
+    void Caption(Point c,const std::string& t,float scale,unsigned,float opacity) {
+        Check(!t.empty() && c.y+11*scale<98 && opacity>0 && opacity<=1,"single-line vertical label");
+        ++texts;
+    }
+    void Readout(Point c,const std::string& t,float size,unsigned,float width,float=1) {
+        Check(!t.empty() && c.y+.5f*size+2<98 && width*.5f+2<68,"readout within overlay");
+        ++texts;
+    }
+};
+
+static void CheckAttitude() {
+    constexpr Layout layout{{0,0},1};
+    constexpr auto material=WaypointArrow::gold;
+    static_assert(material.face==Floating::gold.face && material.lit==Floating::gold.lit &&
+                  material.shade==Floating::gold.shade && material.edge==Floating::gold.edge &&
+                  material.side==Floating::gold.side && material.dark==Floating::gold.dark);
+    static_assert(WaypointArrow::outline[0].y==42 && WaypointArrow::outline[1].x==30 &&
+                  WaypointArrow::outline[2].x==12 && WaypointArrow::outline[3].y==-33 &&
+                  WaypointArrow::capFraction==.30f);
+    for(int yaw:{-90,90}) {
+        const Attitude::Frame side(yaw*rad,0,0);
+        const Attitude::Plate plate(side);
+        const Floating::Pose original(yaw*rad);
+        for (auto v:WaypointArrow::outline) for (float h:{3.f,-7.f}) {
+            const auto a=plate.project(v.x,v.y,h), b=original.project(v.x,v.y,h);
+            Check(std::hypot(a.x-b.x,a.y-b.y)<.01,"left/right match V12 vertices");
+        }
+    }
+    for (int yaw=-180;yaw<=180;yaw++) for (int elevation=-90;elevation<=90;elevation++) {
+        const Attitude::Frame frame(yaw*rad,elevation*rad,0);
+        const auto a=frame.axis;
+        Check(std::abs(a.dot(a)-1)<1e-5 && std::abs(a.dot(frame.right))<1e-5 &&
+              std::abs(a.dot(frame.up))<1e-5,"orthonormal pointer axes");
+        AttitudeProbe probe;
+        Attitude::DrawVector(probe,layout,frame);
+        Check(probe.faces>=3,"no empty pose");
+    }
+    for(int yaw:{-90,90,180,0}) {
+        const auto c=Attitude::Resolve(0,-100,-yaw,{0,Q::Near},0).value();
+        const Attitude::Frame f(c.angles.yaw,c.angles.pitch,0);
+        const Attitude::Plate plate(f);
+        const auto tip=plate.project(0,42,0),end=plate.project(0,-33,0);
+        AttitudeProbe p;
+        Attitude::Paint(p,layout,c,0.);
+        Check(p.texts==2 && c.Distance()==100,"horizontal cardinal readout");
+        if (yaw==0) Check(f.axis.z>.999 && !p.caps && !p.wraps && p.faces==6,"front shows tail and shoulders");
+        if (yaw==180) Check(f.axis.z<-.999 && !p.caps && p.wraps==4,"rear shows white wrap on both sides of tip");
+        if (std::abs(yaw)==90) Check(tip.x*yaw>3779 && end.x*yaw<-2969 &&
+            std::abs(tip.y)<.001 && p.caps==2 && p.wraps==2,"full horizontal left/right profile");
+    }
+    const Attitude::Frame up(0,35*rad,35*rad), level(0,0,35*rad);
+    Check(up.axis.z>.999 && std::abs(up.axis.y)<.001 && level.axis.y<-.5,
+          "camera pitch changes screen height relative to horizon");
+    auto above=Attitude::Resolve(0,0,{}, {5000,Q::Near},0).value();
+    Check(above.angles.verticalOnly && above.bearing && above.angles.pitch>1.57,"vertical without yaw");
+    auto unknown=Attitude::Resolve(30,40,0,{},{}).value();
+    AttitudeProbe fallback;
+    Attitude::Paint(fallback,layout,unknown,45.);
+    Check(!unknown.trusted && fallback.texts==2 && unknown.Distance()==50,"unknown height gives flat range");
+    auto missing=Attitude::Resolve(10,0,{}, {1200,Q::Near},0).value();
+    AttitudeProbe blank;
+    Attitude::Paint(blank,layout,missing,{});
+    Check(!blank.faces && blank.texts==2,"no stale pointer without heading");
+    std::cout<<"Attitude: 65341 orientations and four directional silhouettes passed\n";
+}
+
+static void CheckVerticalBlend() {
+    using Attitude::VerticalBlend;
+    const auto cue=[](double distance,int height,Q quality=Q::Near) {
+        return Attitude::Resolve(distance,0,0,{height,quality},0).value();
+    };
+    for (int sign:{1,-1}) {
+        const auto close=cue(3,sign*1800), middle=cue(4,sign*1800);
+        Check(VerticalBlend(close)==1 && close.Distance()>18,"horizontal range, not slant range");
+        Check(VerticalBlend(middle)==.5f && VerticalBlend(cue(5,sign*1800))==0 &&
+              VerticalBlend(cue(5.01,sign*1800))==0,"5 m gate and symmetric fade");
+        Check(VerticalBlend(cue(0,sign*100))==0 && VerticalBlend(cue(3,sign*250))==0 &&
+              VerticalBlend(cue(3,sign*400))>0 && VerticalBlend(cue(3,sign*400))<1,
+              "same floor and shallow angles retain spatial navigation");
+        Check(!VerticalBlend(cue(1,sign*1800,Q::Approximate)) &&
+              !VerticalBlend(cue(1,sign*1800,Q::Conflicting)) &&
+              !VerticalBlend(*Attitude::Resolve(1,0,0,{sign*1800,Q::Near},{})),
+              "vertical cue requires reliable height");
+        float prev=1;
+        for(int i=0;i<=600;++i) {
+            const float v=VerticalBlend(cue(.01*i,sign*1800));
+            Check(v<=prev && v>=0 && prev-v<.008f,"continuous vertical transition");
+            prev=v;
+        }
+        struct Probe : AttitudeProbe {
+            int capAlpha=0, markAlpha=0;
+            float apex=0;
+            void Triangle(Point a,Point b,Point c,unsigned rgb,int alpha) {
+                AttitudeProbe::Triangle(a,b,c,rgb,alpha);
+                if (rgb==0xffffff) capAlpha=alpha;
+                if (rgb==WaypointArrow::gold.lit && a.x==0 && std::abs(a.y)==21) {
+                    apex=a.y;
+                    markAlpha=alpha;
+                }
+            }
+        };
+        for(double pitch:{-55.,0.,55.}) {
+            Probe full;
+            Attitude::Version16::Paint(full,{{0,0},1},close,pitch);
+            Check(full.faces==8 && full.markAlpha==255 && full.apex==-21*sign &&
+                  !full.capAlpha && full.texts==2,"upright double chevron despite pitch");
+        }
+        for (int hz:{10,30,60,120}) {
+            Attitude::VerticalFade fade;
+            const double dt=1./hz;
+            fade.Update(cue(6,sign*1800),-1);
+            for (int i=1;i<=hz;++i) fade.Update(cue(5.-i*dt,sign*1800),dt);
+            for (int i=0;i<hz;++i) fade.Update(middle,dt);
+            Check(fade.opacity==1,"stationary at 4 m settles to chevrons");
+            for (int i=0;i<hz;++i) fade.Update(cue(4.05,sign*1800),dt);
+            Check(fade.opacity==1,"minor jitter does not switch direction");
+            for (int i=0;i<hz;++i) fade.Update(cue(4.6,sign*1800),dt);
+            Check(fade.opacity==0,"outer transition settles to V15");
+            fade.Update(close,-1);
+            Check(fade.Update(cue(5,sign*1800),dt)==0,"never linger past 5 m");
+            fade.Update(close,-1);
+            Check(fade.Update(cue(1,sign*1800,Q::Missing),dt)==0,"drop stale height");
+        }
+        Probe mix;
+        Attitude::Version16::Paint(mix,{{0,0},1},middle,0.);
+        Check(mix.capAlpha==128 && mix.markAlpha==128 && mix.texts==2,"both glyphs fade at 4 m");
+    }
+    std::cout<<"Vertical fade: 5 m boundary, height gating, up/down, opacity and pitch passed\n";
+}
+
+static void CheckVerticalIndicator() {
+    struct Probe : AttitudeProbe {
+        int halves=0,light=0,mid=0,apex=0,tipOpacity=0,markOpacity=0;
+        int goldFaces=0,groundArcs=0;
+        float top=100,bottom=-100;
+        unsigned tint=0;
+        std::string label;
+        void Path(const std::array<Point,21>& pts,unsigned color,int,float) {
+            AttitudeProbe::Path(pts,0,0,0);
+            if (color==0xffd273 && std::all_of(pts.begin(),pts.end(),[](Point p){
+                return p.y>=28 && p.y<=40;
+            })) ++groundArcs;
+            ++halves;
+            Check(std::abs(std::abs(pts[0].y)-34)<.01 && std::abs(std::abs(pts[0].x)-31)<.01,
+                  "landing ellipse matches original size");
+        }
+        void Triangle(Point a,Point b,Point c,unsigned rgb,int alpha) {
+            AttitudeProbe::Triangle(a,b,c,rgb,alpha);
+            if(rgb==0xffffff) tipOpacity=alpha;
+            if(a.x!=0 || std::abs(b.x)!=25) return;
+            if (rgb==0xffedac || rgb==0xffb437) ++goldFaces;
+            top=std::min({top,a.y,b.y,c.y});
+            bottom=std::max({bottom,a.y,b.y,c.y});
+            if(std::abs(a.y)>=24) apex=int(a.y);
+            if(rgb==0xc4faff || rgb==0xffedac) ++light;
+            if(rgb==0x46d6ff || rgb==0xffb437) ++mid;
+            markOpacity=alpha;
+        }
+        void Caption(Point c,const std::string& t,float scale,unsigned color,float opacity) {
+            AttitudeProbe::Caption(c,t,scale,color,opacity);
+            label=t;
+            tint=color;
+        }
+    };
+    for(int sign:{-1,1}) {
+        const auto cue=*Attitude::Resolve(0,0,{}, {sign*10000,Q::Near},0);
+        // Keep the original V4 colour and geometry checks against its archived renderer.
+        {
+            Probe full;
+            const Compass::Palette old=sign>0 ? Compass::Colors(cue) :
+                Compass::Palette{0xc4faff,0x46d6ff,0x1583bd,0x165580,0x0b2b52,0x77eaff};
+            Compass::DrawVertical(full,{{0,0},1},sign,old);
+            full.Caption({0,72},SphereReadout(cue,0),1,old.rim,1);
+
+            Check(full.halves==2 && full.faces==8 && full.light==4 && full.mid==4 &&
+                  full.markOpacity==255 && full.apex==-24*sign && !full.tipOpacity,
+                  "V4 vertical chevrons and landing ring are camera independent");
+            Check(full.texts==1 && full.tint==(sign>0?0xffd273u:0x77eaffu) &&
+                  full.label==SphereReadout(cue,0),"one original direction, range and signed height caption");
+        }
+        for(double pitch:{-55.,0.,55.}) {
+            Probe current;
+            Attitude::Paint(current,{{0,0},1},cue,pitch);
+            Check(current.halves==2 && current.groundArcs==2 && current.faces==8 &&
+                  current.goldFaces==8 && current.light==4 && current.mid==4 &&
+                  current.markOpacity==255 && !current.tipOpacity,
+                  "fixed gold ground ring and two gold chevrons at every pitch");
+            Check(current.top==-30 && current.bottom==24 && current.apex==(sign>0?-30:24),
+                  "both directions share a footprint clear of the ground");
+            Check(current.texts==1 && current.tint==0xffd273 && current.label==SphereReadout(cue,0),
+                  "gold single line with original signed height");
+        }
+        Probe mixed,boundary;
+        Attitude::Paint(mixed,{{0,0},1},*Attitude::Resolve(4,0,0,{sign*1200,Q::Near},0),0.);
+        Attitude::Paint(boundary,{{0,0},1},*Attitude::Resolve(5,0,0,{sign*1200,Q::Near},0),0.);
+        Check(mixed.groundArcs==2 && mixed.goldFaces==8 && mixed.tint==0xffd273,
+              "ground stays below and gold through the dissolve");
+        Check(mixed.halves==2 && mixed.tipOpacity==128 && mixed.markOpacity==128 &&
+              mixed.texts==1 && mixed.label.find("13m")!=std::string::npos,
+              "4 m dissolve, slant range and single caption");
+        Check(!boundary.halves && boundary.tipOpacity==255 && boundary.texts==2 && boundary.label.empty(),
+              "5 m retains V15");
+    }
+    std::cout<<"V18: fixed ground, gold faces, caption, camera and fade passed\n";
+}
+
+static void CheckSphere() {
+    const auto high=ResolveSphere(0,-90,0,{13000,Q::Near},10).value();
+    Check(high.trusted && high.Distance()==150 && high.deltaZ==120 &&
+          std::abs(high.angles.pitch-std::atan2(120.,90.))<1e-6,"no clamp or 75 m cutoff");
+    const auto proj=ProjectSphere(high);
+    Check(proj.tip.y<proj.foot.y && proj.forward>0 &&
+          SphereReadout(high,proj.forward).find("+120m")!=std::string::npos,"up and ahead");
+    const auto low=ResolveSphere(0,-90,180,{-12000,Q::Near},0).value();
+    const auto back=ProjectSphere(low);
+    Check(back.forward<0 && back.tip.y>back.foot.y && low.Distance()==150,"below behind");
+    const auto overhead=ResolveSphere(0,0,{}, {1500,Q::Near},0).value();
+    Check(overhead.bearing && overhead.angles.verticalOnly && overhead.Distance()==15 &&
+          ProjectSphere(overhead).tip.y < -29,"overhead without yaw");
+    const auto guess=ResolveSphere(30,40,0,{12000,Q::Approximate},0).value();
+    Check(!guess.trusted && guess.deltaZ && guess.Distance()==50 &&
+          SphereReadout(guess,0).find("120m")==std::string::npos,"no false height precision");
+    for (const auto quality:{Q::Conflicting,Q::Missing,Q::SpecialGravity}) {
+        auto flat=ResolveSphere(30,40,0,{9000,quality},5).value();
+        Check(!flat.deltaZ && flat.Distance()==50 && flat.angles.pitch==0,"unknown floor");
+    }
+    const auto noFix=ResolveSphere(3,4,{}, {8000,Q::Near},{}).value();
+    Check(!noFix.deltaZ && !noFix.bearing && noFix.Distance()==5,"distance survives lost OCR and yaw");
+    Check(!ResolveSphere(NAN,0,0,{},0) && !ResolveSphere(0,INFINITY,0,{},0),"invalid coordinates");
 }
 
 static void CheckAnchorOnlyAcquisition() {
@@ -736,6 +1254,16 @@ static void Preview(const std::string& root, const std::string& path, int index)
 int main(int argc,char** argv) try {
     CheckProjectionGeometry();
     CheckDirectionModes();
+    CheckSphere();
+    CheckDart();
+    CheckDartVisibility();
+    CheckRearAndVertical();
+    CheckFlightView();
+    CheckArrowBearing();
+    CheckFloatingArrow();
+    CheckAttitude();
+    CheckVerticalBlend();
+    CheckVerticalIndicator();
     CheckAnchorOnlyAcquisition();
     CheckHeight();
     CheckDirection();

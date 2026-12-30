@@ -6,7 +6,7 @@
 
 namespace DirectionHud {
 // Values are shared with the settings page and the configure command.
-enum class Mode { Off, Arrow, Anchor, Both, Hybrid };
+enum class Mode { Off, Arrow, Anchor, Both, Hybrid, Sphere };
 // A valid route sample keeps acquisition alive even when neither glyph
 // was painted. In particular, the first OCR fix cannot draw an anchor yet.
 class RouteContinuity {
