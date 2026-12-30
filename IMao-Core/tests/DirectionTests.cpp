@@ -2,6 +2,7 @@
 #include "Runtime/MarkerElevation.h"
 #include "Runtime/NavigationHeight.h"
 #include "Runtime/DirectionMode.h"
+#include "Runtime/GlobeMotion.h"
 #include "Runtime/AnchorMotion.h"
 #include "Runtime/VisualPitch.h"
 #ifdef IMAO_SPATIAL_PREVIEW
@@ -44,7 +45,8 @@ static void CheckDirectionModes() {
     struct Case { Mode mode; bool projection, withAnchor, withoutAnchor; };
     for (auto c : { Case{Mode::Off,false,false,false}, Case{Mode::Arrow,false,true,true},
                     Case{Mode::Anchor,true,false,false}, Case{Mode::Both,true,true,true},
-                    Case{Mode::Hybrid,true,false,true}, Case{Mode::Sphere,false,false,false} }) {
+                    Case{Mode::Hybrid,true,false,true}, Case{Mode::Sphere,false,false,false},
+                    Case{Mode::SphereAnchor,true,false,false} }) {
         SetMode(c.mode);
         Check(CurrentMode()==c.mode && UsesAnchor(c.mode)==c.projection &&
               ShowArrow(c.mode,true)==c.withAnchor && ShowArrow(c.mode,false)==c.withoutAnchor,
@@ -403,7 +405,8 @@ static void CheckAttitude() {
 }
 
 static void CheckVerticalBlend() {
-    using Attitude::VerticalBlend;
+    // Retain the previous five-metre calibration as a regression case.
+    const auto VerticalBlend=[](const SphereCue& c){return Attitude::VerticalBlend(c,5.);};
     const auto cue=[](double distance,int height,Q quality=Q::Near) {
         return Attitude::Resolve(distance,0,0,{height,quality},0).value();
     };
@@ -446,21 +449,21 @@ static void CheckVerticalBlend() {
         for (int hz:{10,30,60,120}) {
             Attitude::VerticalFade fade;
             const double dt=1./hz;
-            fade.Update(cue(6,sign*1800),-1);
-            for (int i=1;i<=hz;++i) fade.Update(cue(5.-i*dt,sign*1800),dt);
-            for (int i=0;i<hz;++i) fade.Update(middle,dt);
+            fade.Update(cue(6,sign*1800),-1,5.);
+            for (int i=1;i<=hz;++i) fade.Update(cue(5.-i*dt,sign*1800),dt,5.);
+            for (int i=0;i<hz;++i) fade.Update(middle,dt,5.);
             Check(fade.opacity==1,"stationary at 4 m settles to chevrons");
-            for (int i=0;i<hz;++i) fade.Update(cue(4.05,sign*1800),dt);
+            for (int i=0;i<hz;++i) fade.Update(cue(4.05,sign*1800),dt,5.);
             Check(fade.opacity==1,"minor jitter does not switch direction");
-            for (int i=0;i<hz;++i) fade.Update(cue(4.6,sign*1800),dt);
+            for (int i=0;i<hz;++i) fade.Update(cue(4.6,sign*1800),dt,5.);
             Check(fade.opacity==0,"outer transition settles to V15");
-            fade.Update(close,-1);
-            Check(fade.Update(cue(5,sign*1800),dt)==0,"never linger past 5 m");
-            fade.Update(close,-1);
-            Check(fade.Update(cue(1,sign*1800,Q::Missing),dt)==0,"drop stale height");
+            fade.Update(close,-1,5.);
+            Check(fade.Update(cue(5,sign*1800),dt,5.)==0,"never linger past 5 m");
+            fade.Update(close,-1,5.);
+            Check(fade.Update(cue(1,sign*1800,Q::Missing),dt,5.)==0,"drop stale height");
         }
         Probe mix;
-        Attitude::Version16::Paint(mix,{{0,0},1},middle,0.);
+        Attitude::Version16::Paint(mix,{{0,0},1},middle,0.,VerticalBlend(middle));
         Check(mix.capAlpha==128 && mix.markAlpha==128 && mix.texts==2,"both glyphs fade at 4 m");
     }
     std::cout<<"Vertical fade: 5 m boundary, height gating, up/down, opacity and pitch passed\n";
@@ -529,8 +532,10 @@ static void CheckVerticalIndicator() {
                   "gold single line with original signed height");
         }
         Probe mixed,boundary;
-        Attitude::Paint(mixed,{{0,0},1},*Attitude::Resolve(4,0,0,{sign*1200,Q::Near},0),0.);
-        Attitude::Paint(boundary,{{0,0},1},*Attitude::Resolve(5,0,0,{sign*1200,Q::Near},0),0.);
+        const auto oldMix=*Attitude::Resolve(4,0,0,{sign*1200,Q::Near},0);
+        const auto oldBoundary=*Attitude::Resolve(5,0,0,{sign*1200,Q::Near},0);
+        Attitude::Paint(mixed,{{0,0},1},oldMix,0.,Attitude::VerticalBlend(oldMix,5.));
+        Attitude::Paint(boundary,{{0,0},1},oldBoundary,0.,Attitude::VerticalBlend(oldBoundary,5.));
         Check(mixed.groundArcs==2 && mixed.goldFaces==8 && mixed.tint==0xffd273,
               "ground stays below and gold through the dissolve");
         Check(mixed.halves==2 && mixed.tipOpacity==128 && mixed.markOpacity==128 &&
@@ -540,6 +545,119 @@ static void CheckVerticalIndicator() {
               "5 m retains V15");
     }
     std::cout<<"V18: fixed ground, gold faces, caption, camera and fade passed\n";
+}
+
+static void CheckCompactGlobe() {
+    using namespace std::chrono_literals;
+    using Attitude::VerticalBlend;
+    using Attitude::SphereHeading;
+    for(auto size:{cv::Size(1280,720),cv::Size(1920,1080),cv::Size(2560,1440),
+                   cv::Size(3840,2160),cv::Size(3440,1440)}) {
+        const auto old=Place(size.width,size.height);
+        const float status=std::max(1.f,old.scale);
+        const auto compact=PlaceSphere(size.width,size.height,status,0);
+        const auto wrapped=PlaceSphere(size.width,size.height,status,105*status);
+        Check(compact.center.x==old.center.x && compact.center.y<old.center.y &&
+              std::abs(compact.scale-old.scale*.75f)<.001 &&
+              compact.center.y-72*compact.scale>=75*status &&
+              wrapped.center.y-72*wrapped.scale>=105*status &&
+              wrapped.center.y+98*wrapped.scale<size.height,"compact globe clears reserved bar");
+    }
+    struct OpacityProbe:AttitudeProbe {
+        int brightest=0;
+        float caption=0;
+        void Triangle(Point a,Point b,Point c,unsigned rgb,int alpha) {
+            AttitudeProbe::Triangle(a,b,c,rgb,alpha);
+            brightest=std::max(brightest,alpha);
+        }
+        void Caption(Point,const std::string&,float,unsigned,float opacity){caption=opacity;}
+    };
+    for (int sign:{1,-1}) {
+        const auto make=[&](double d){return *Attitude::Resolve(d,0,0,{sign*2000,Q::Near},0);};
+        Check(VerticalBlend(make(10))==0 && VerticalBlend(make(10.01))==0 &&
+              VerticalBlend(make(9))==.5f && VerticalBlend(make(8))==1 &&
+              VerticalBlend(make(6))==1,"10 m gate and 8 m full vertical");
+        Check(!VerticalBlend(*Attitude::Resolve(8,0,0,{sign*300,Q::Near},0)) &&
+              !VerticalBlend(*Attitude::Resolve(7,0,0,{sign*2000,Q::Approximate},0)),
+              "shallow or uncertain target does not flip vertically");
+        OpacityProbe p;
+        Attitude::PaintOverlay(p,{{0,0},1},make(7),0.);
+        Check(p.brightest==230 && std::abs(p.caption-.9f)<.001,"90 percent marks and caption");
+        Attitude::VerticalFade fade;
+        fade.Update(make(11),-1);
+        for(int i=0;i<30;++i) fade.Update(make(8),1./60);
+        Check(fade.opacity==1 && fade.Update(make(10),.01)==0,"vertical fade resets on exit");
+    }
+    const auto start=SphereHeading::Time{}+10s;
+    for(int sign:{-1,1}) for(int hz:{30,60,120}) {
+        SphereHeading tracker;
+        for(int i=0;i<=hz;++i){
+            auto t=start+std::chrono::microseconds(i*1000000/hz);
+            const double angle=std::remainder(350.+sign*360.*i/hz,360.);
+            const auto sample=tracker.Update({t,t,angle},{},t);
+            Check(sample.angle && std::abs(*sample.angle-angle)<.001,"turn across north");
+        }
+        const auto end=start+1s;
+        AnchorHeading rejected{};
+        rejected.conflict=true;
+        for(int ms:{33,67,100,160,220,260}) {
+            auto t=end+std::chrono::milliseconds(ms);
+            auto sample=tracker.Update({t,t,120},rejected,t);
+            Check(sample.angle && sample.opacity>0 && sample.opacity<=1,"short conflict does not blink");
+            const double coast=std::remainder(*sample.angle-350.,360.);
+            Check(std::abs(coast)<=45.01 && (ms>100 || std::abs(coast-sign*.36*ms)<.1),
+                  "bounded continuation uses the shortest angular delta");
+        }
+        Check(!tracker.Update({},rejected,end+320ms).angle,"no unbounded stale bearing");
+        Check(tracker.Update({end+350ms,end+350ms,75},{},end+350ms).angle==75,"reacquire immediately");
+        tracker={};
+        Check(!tracker.Update({},{},end+360ms).angle,"target switch clears heading");
+    }
+    std::cout<<"Compact globe: 10 m, scale, opacity, fast turns, conflicts and expiry passed\n";
+}
+
+static void CheckGlobeMotion() {
+    using namespace std::chrono_literals;
+    const auto start=std::chrono::steady_clock::time_point{}+2s;
+    Check(UsesSphere(Mode::SphereAnchor) && UsesAnchor(Mode::SphereAnchor) &&
+          !UsesSphere(Mode::Both) && UsesSphere(Mode::Sphere) && !UsesAnchor(Mode::Sphere),
+          "independent globe and anchor modes");
+    const auto make=[](double yaw){return *Attitude::Resolve(0,-50,-yaw,{0,Q::Near},0);};
+    for (int hz:{30,60,120}) {
+        Attitude::GlobeMotion motion;
+        const auto at=[&](int i){return start+std::chrono::microseconds(1000000*i/hz);};
+        auto first=make(179);
+        motion.Update(first,20.,start);
+        auto next=make(-179);
+        const auto held=motion.Update(next,{},at(1));
+        Check(held && std::abs(*held-20)<.01 && std::abs(next.angles.yaw)>178*rad,
+              "short pitch gap and north crossing do not jump");
+        for(int i=2;i<=hz;++i){
+            auto c=make(0);
+            auto pitch=motion.Update(c,{},at(i));
+            if(i>=2+hz/12) Check(std::abs(c.angles.yaw)<3*rad,"half turn catches up promptly");
+            if(i==hz) Check(!pitch,"long pitch loss returns to level");
+            Check(c.Distance()==50 && c.bearing,"display has no effect on navigation");
+        }
+        motion={};
+        auto reset=make(75);
+        motion.Update(reset,{},at(hz+1));
+        Check(std::abs(reset.angles.yaw-75*rad)<1e-6,"no carry between targets");
+        Attitude::GlobeBank bank;
+        for(int i=0;i<2*hz;++i) {
+            const double t=double(i)/hz;
+            const auto plate=bank.Update(Attitude::Frame(.01*std::sin(13*t),0,.012*std::cos(13*t)),1.f/hz);
+            Check(std::abs(plate.width.x)>.995 && std::abs(plate.width.dot(plate.axis))<.0001 &&
+                  plate.normal.z<=.0001,"end-on jitter leaves the plate level");
+        }
+        for(int i=0;i<2*hz;++i) {
+            const Attitude::Frame f(i*360.*rad/hz,0,0);
+            const auto plate=bank.Update(f,1.f/hz);
+            Check(plate.axis.dot(f.axis)>.9999 && std::abs(plate.normal.dot(plate.width))<.0001,
+                  "bank smoothing never moves the target axis");
+        }
+    }
+    std::cout<<"Globe motion: combo, pitch loss, fast turns and bank passed\n";
 }
 
 static void CheckSphere() {
@@ -1264,6 +1382,8 @@ int main(int argc,char** argv) try {
     CheckAttitude();
     CheckVerticalBlend();
     CheckVerticalIndicator();
+    CheckCompactGlobe();
+    CheckGlobeMotion();
     CheckAnchorOnlyAcquisition();
     CheckHeight();
     CheckDirection();

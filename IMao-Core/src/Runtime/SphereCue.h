@@ -1,5 +1,6 @@
 #pragma once
 #include "DirectionCue.h"
+#include "AnchorAlignment.h"
 
 namespace DirectionHud {
 // The horizontal plane is fixed to the world. Only yaw follows the camera.
@@ -10,6 +11,7 @@ struct SphereCue {
     std::optional<double> deltaZ;
     bool trusted = false;
     bool bearing = false;
+    float bearingOpacity = 1;
 
     double Distance() const {
         return trusted ? std::hypot(horizontal, *deltaZ) : horizontal;
@@ -17,10 +19,58 @@ struct SphereCue {
 };
 
 namespace Attitude {
+// Heading continuity is display-only. Never write predictions back as
+// measurements, extend their observation time or carry them to a new route.
+struct SphereHeading {
+    using Time=AnchorHeading::Time;
+    struct Sample {
+        std::optional<double> angle;
+        float opacity=1;
+    };
+    AnchorHeading last{};
+    double rate=0,previousRate=0;
+    bool haveRate=false;
+
+    Sample Update(AnchorHeading direct,AnchorHeading worker,Time now) {
+        using namespace std::chrono_literals;
+        const auto chosen=ProjectionHeading(worker,direct,now);
+        if (chosen.Fresh(now) && std::isfinite(chosen.angle) &&
+            chosen.at>last.at && chosen.observed>=last.observed) {
+            const auto dt=chosen.at-last.at;
+            if (last.at!=Time{} && dt>=5ms && dt<=110ms && !chosen.conflict) {
+                const double v=std::remainder(chosen.angle-last.angle,360.)/
+                               std::chrono::duration<double>(dt).count();
+                // Two agreeing deltas are required before coasting through a turn.
+                rate=haveRate && std::abs(v-previousRate)<75 && std::abs(v)<=720
+                    ? .5*(v+previousRate) : 0.;
+                previousRate=v;
+                haveRate=true;
+            } else {
+                rate=0;
+                haveRate=false;
+            }
+            last=chosen;
+        }
+        if (last.at==Time{} || now<last.at || now-last.observed>=320ms) {
+            *this={};
+            return {};
+        }
+        const auto age=now-last.observed;
+        const double gap=std::chrono::duration<double>(now-last.at).count();
+        // Extrapolate by at most 120 ms / 45 degrees. A worker estimate
+        // already includes optical motion, so never compound it.
+        const double coast=last.at==last.observed && !last.conflict
+            ? std::clamp(rate*std::min(gap,.12),-45.,45.) : 0.;
+        const float t=std::clamp(std::chrono::duration<float>(age-120ms).count()/.20f,0.f,1.f);
+        return {std::remainder(last.angle+coast,360.),1.f-t*t*(3.f-2.f*t)};
+    }
+};
+
 // Use the horizontal fix, not slant range or camera pitch. Smoothstep has
-// zero slope at the edges, so small position errors at 5 m stay invisible.
-inline float VerticalBlend(const SphereCue& cue) {
-    if (!cue.trusted || !cue.deltaZ || cue.horizontal>=5.) return 0;
+// zero slope at the edges, so small position errors at the outer limit stay invisible.
+inline constexpr double verticalRange=10.;
+inline float VerticalBlend(const SphereCue& cue,double range=verticalRange) {
+    if (!cue.trusted || !cue.deltaZ || cue.horizontal>=range) return 0;
     const double height=std::abs(*cue.deltaZ);
     if (height<2. || height<=cue.horizontal) return 0;
     const auto smooth=[](double t) {
@@ -30,7 +80,7 @@ inline float VerticalBlend(const SphereCue& cue) {
     // A shallow approach should retain the bearing. The angle gate
     // opens from 45 to 60 degrees above/below the horizontal plane.
     const double angle=std::atan2(height,cue.horizontal);
-    return float(smooth((5.-cue.horizontal)/2.)*smooth((angle-45*rad)/(15*rad)));
+    return float(smooth((range-cue.horizontal)/2.)*smooth((angle-45*rad)/(15*rad)));
 }
 
 // Let movement drive the dissolve, but never leave two glyphs on top of
@@ -39,8 +89,8 @@ struct VerticalFade {
     float anchor=0,opacity=0;
     double dwell=0;
     bool vertical=false;
-    float Update(const SphereCue& cue,double seconds) {
-        const float mix=VerticalBlend(cue);
+    float Update(const SphereCue& cue,double seconds,double range=verticalRange) {
+        const float mix=VerticalBlend(cue,range);
         if (mix==0 || !(seconds>=0 && seconds<=.4)) {
             anchor=opacity=mix;
             dwell=0;

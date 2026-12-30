@@ -136,7 +136,7 @@ std::string DescribeRect(const RECT& rect) {
 // The full status bar reaches across the client, so the non-minimal style adds its rectangle to this
 // one: the window then holds everything that is drawn, and the minimal style keeps the window at the
 // minimap alone with the state shown as a ball instead.
-RECT MiniOverlayClientRect(const RECT& gameClient, bool withStatusBar, bool navigating) {
+RECT MiniOverlayClientRect(const RECT& gameClient, bool withStatusBar, bool navigating, const DirectionHud::Layout& hud) {
     const auto area = ScreenCoordinate::SpecifyScreenCoordinate(gameClient, hud::kMinimap);
     const double padding = std::max({std::clamp(gameClient.right * 0.025, 30.0, 60.0),
         24.0 * OverlayUiScale::Frame(OverlayUiScale::Part::StatusBall),
@@ -149,7 +149,6 @@ RECT MiniOverlayClientRect(const RECT& gameClient, bool withStatusBar, bool navi
     if (navigating) {
         // Reserve a stable envelope through camera/OCR dropouts; resizing the
         // swap chain on every heading or label change would cause hitching.
-        const auto hud = DirectionHud::Place(gameClient.right, gameClient.bottom);
         // Allow the single-line vertical caption up to 184 scaled pixels.
         right = std::max<double>(right, hud.center.x + 96*hud.scale);
         bottom = std::max<double>(bottom, hud.center.y + 98*hud.scale);
@@ -612,18 +611,18 @@ int ImGuiOverWindows::start()
         std::optional<DirectionHud::CameraView> anchorView;
         auto directionPlayer=markerFrame ? markerFrame->direction.player : std::nullopt;
         DirectionHud::AnchorDrawTrace trace;
-        const bool sphereMode=directionMode==DirectionHud::Mode::Sphere;
+        const bool sphereMode=DirectionHud::UsesSphere(directionMode);
         const bool visionGameplay=(DirectionHud::UsesAnchor(directionMode) || sphereMode) &&
             foreground==h_window && markerFrame && markerFrame->focused &&
             !markerFrame->mapVisible && markerFrame->minimapVisible && markerFrame->playerScene>0 &&
             DirectionHud::Vision::CanTrackViewport(clientSize,markerFrame->geometryRevision,GameCaptureTarget::Revision()) &&
             markerFrame->clientRect.right==clientSize.width && markerFrame->clientRect.bottom==clientSize.height;
-        const bool anchorGameplay=visionGameplay && !sphereMode;
+        const bool anchorGameplay=visionGameplay && DirectionHud::UsesAnchor(directionMode);
         auto cameraInput=anchorMouse.Update(anchorGameplay,markerFrame?markerFrame->playerScene:0,
             markerFrame && !markerFrame->direction.itemId.empty() && markerFrame->direction.target.match==MarkerElevation::Match::Near);
-        // In sphere mode only feed the vision tracker. Do not register an
+        // In sphere-only mode feed just the vision tracker. Do not register an
         // input sink, start anchor OCR, or switch to a full-screen overlay.
-        if (sphereMode && visionGameplay && markerFrame->Fresh() &&
+        if (sphereMode && !anchorGameplay && visionGameplay && markerFrame->Fresh() &&
             !markerFrame->direction.itemId.empty() && markerFrame->direction.target.Usable())
             cameraInput=DirectionHud::CameraInput{};
         if (!anchorGameplay || markerFrame->direction.itemId.empty()) {
@@ -700,6 +699,11 @@ int ImGuiOverWindows::start()
         const bool forceFullOverlay = Isolation::Enabled(Isolation::kForceFullOverlay);
         OverlayUiScale::SetFrame(GetDpiForWindow(h_window), GameRect.right, GameRect.bottom);
         const bool statusBarEnabled = RuntimeStatus::Snapshot().statusBarEnabled;
+        const auto directionLayout = sphereMode
+            ? DirectionHud::PlaceSphere(GameRect.right,GameRect.bottom,
+                OverlayUiScale::Frame(OverlayUiScale::Part::MapStatus),
+                statusBarEnabled ? float(RuntimeStatusBar::ReservedBounds().bottom) : 0.f)
+            : DirectionHud::Place(GameRect.right,GameRect.bottom);
         bool minimapWindowRequested = false;
         // The same flag picks the window's rectangle and the bar's switch, so a bar the player enabled is
         // never drawn where the window cannot reach it.
@@ -725,7 +729,7 @@ int ImGuiOverWindows::start()
             const bool gameClientKnown = OverlayWindowBounds::GameClient(h_window, physicalGame);
             RECT target = physicalGame;
             if (gameClientKnown && minimapWindowRequested) {
-                miniClient = fullDirection ? GameRect : MiniOverlayClientRect(GameRect, statusBarEnabled, navigating);
+                miniClient = fullDirection ? GameRect : MiniOverlayClientRect(GameRect, statusBarEnabled, navigating, directionLayout);
                 miniOverlay = miniClient.right > miniClient.left && miniClient.bottom > miniClient.top;
                 if (miniOverlay) target = {physicalGame.left + miniClient.left, physicalGame.top + miniClient.top,
                     physicalGame.left + miniClient.right, physicalGame.top + miniClient.bottom};
@@ -823,7 +827,7 @@ int ImGuiOverWindows::start()
                 GameRect = {0, 0, client.right, client.bottom};
                 // Re-derived from the same fresh client size the drawing will use, so the offset and
                 // the drawing space can never disagree about where the minimap is.
-                miniClient = fullDirection ? GameRect : MiniOverlayClientRect(GameRect, statusBarEnabled, navigating);
+                miniClient = fullDirection ? GameRect : MiniOverlayClientRect(GameRect, statusBarEnabled, navigating, directionLayout);
             }
         }
         if (!miniOverlay) GameRect = {0, 0, static_cast<LONG>(bufferSize.after.clientWidth),
@@ -1053,7 +1057,7 @@ int ImGuiOverWindows::start()
                         DrawRouteOnMinMap::DrawFreeMarkers(frame->minimapFreeMarkers,frame->playerScene,useMotion,
                             frame->minimapMarkers.center,frame->minimapMarkers.radius);
                         if (navigating && attached)
-                            anchorDrawn=direction.Draw(*frame, *capture, useMotion, anchorView,directionPlayer,directionMode,trace);
+                            anchorDrawn=direction.Draw(*frame, *capture, useMotion, anchorView,directionPlayer,directionMode,directionLayout,trace);
                         drewMinimap = true;
                         presented.motion = useMotion;
                         if (attached) {
@@ -1289,7 +1293,8 @@ int ImGuiOverWindows::start()
         anchorReadout.Draw(trace);
         if (auto report=anchorReadout.Report(anchorEnd); !report.empty())
             StructuredLogger::Record("info","anchor-preview","xyz",std::move(report));
-        if (anchorPacing.Fast(anchorDrawn && !holdThisFrame,frameStart,anchorEnd))
+        const bool activeGlobe=sphereMode && navigating && minimapDrawnThisFrame;
+        if (anchorPacing.Fast((anchorDrawn || activeGlobe) && !holdThisFrame,frameStart,anchorEnd))
             framePeriod=std::min(framePeriod,OverlayPacing::kRouteCanvasFramePeriod);
         if (anchorGameplay && navigating && anchorEnd-frameStart>=std::chrono::milliseconds(80)) {
             StructuredLogger::Record("info","anchor-preview","slow-frame",

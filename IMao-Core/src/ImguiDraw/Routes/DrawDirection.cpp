@@ -80,7 +80,7 @@ struct ImGuiPainter {
 
 bool Indicator::Draw(const OverlayFrame& frame, const CapturedFrame& capture, const OverlayScreenTransform& motion,
                      std::optional<CameraView> camera, const std::optional<NavigationHeight::Fix>& player,
-                     Mode mode, AnchorDrawTrace& trace) {
+                     Mode mode, const Layout& layout, AnchorDrawTrace& trace) {
     const auto now=Clock::now();
     trace.reason=AnchorDrawTrace::InvalidRoute;
     trace.at=now;
@@ -107,6 +107,9 @@ bool Indicator::Draw(const OverlayFrame& frame, const CapturedFrame& capture, co
         guard={};
         movement={};
         heading.reset();
+        sphereHeading={};
+        globeMotion={};
+        globeBank={};
         lastAnchor.reset();
         cameraFrame=0;
         anchorAt=arrowAt=fadeAt={};
@@ -158,7 +161,6 @@ bool Indicator::Draw(const OverlayFrame& frame, const CapturedFrame& capture, co
         }
     }
     const auto z=player && player->Fresh(now) ? std::optional<int>(player->z) : std::nullopt;
-    const auto layout=Place(capture.image.cols,capture.image.rows);
     ImGuiPainter painter{ImGui::GetBackgroundDrawList()};
     const double dt=std::chrono::duration<double>(now-anchorAt).count();
     bool visible=false;
@@ -166,6 +168,7 @@ bool Indicator::Draw(const OverlayFrame& frame, const CapturedFrame& capture, co
         auto anchor=ProjectWorldAnchor(capture.image.cols,capture.image.rows,bearing.angle,*camera,
                                        direction.itemId,direction.target,spatialPlayer,now,player);
         if (anchor) {
+            const auto anchorScale=Place(capture.image.cols,capture.image.rows).scale;
             // Damp small OCR and heading fluctuations without dragging across
             // the screen on a target switch or a fast turn.
             cv::Point2d pos(anchor->x,anchor->y);
@@ -185,9 +188,9 @@ bool Indicator::Draw(const OverlayFrame& frame, const CapturedFrame& capture, co
             trace.rawX=pos.x;
             trace.rawY=pos.y;
             trace.leadX=x;
-            pos.x=std::clamp(x,54.*layout.scale,capture.image.cols-54.*layout.scale);
+            pos.x=std::clamp(x,54.*anchorScale,capture.image.cols-54.*anchorScale);
             if (lastAnchor && dt>0 && dt<.12) {
-                const double delta=cv::norm(pos-*lastAnchor)/layout.scale;
+                const double delta=cv::norm(pos-*lastAnchor)/anchorScale;
                 if (delta<64) {
                     const double weight=1.-std::exp(-dt*(18.+delta));
                     pos.y=lastAnchor->y+(pos.y-lastAnchor->y)*weight;
@@ -200,7 +203,7 @@ bool Indicator::Draw(const OverlayFrame& frame, const CapturedFrame& capture, co
             anchor->y=pos.y;
             lastAnchor=pos;
             anchorAt=now;
-            PaintAnchor(painter,*anchor,layout.scale);
+            PaintAnchor(painter,*anchor,anchorScale);
             visible=true;
         }
     }
@@ -222,22 +225,18 @@ bool Indicator::Draw(const OverlayFrame& frame, const CapturedFrame& capture, co
         }
         lastAnchor.reset();
     }
-    if (mode == Mode::Sphere) {
-        auto azimuth=heading;
-        if (camera && (camera->bearing.conflict || !heading))
-            azimuth=usable ? std::optional<double>(bearing.angle) : std::nullopt;
-        auto sphere=Attitude::Resolve(east,south,azimuth,direction.target,z);
-        if (!sphere) { arrowAt=fadeAt={}; return false; }
-        if (sphere->bearing && arrowAt!=Clock::time_point{})
-            sphere->angles=Ease(previous,sphere->angles,std::chrono::duration<double>(now-arrowAt).count());
-        previous=sphere->angles;
-        arrowAt=sphere->bearing ? now : Clock::time_point{};
-        const auto mix=verticalFade.Update(*sphere,fadeAt==Clock::time_point{} ?
-            -1. : std::chrono::duration<double>(now-fadeAt).count());
+    if (UsesSphere(mode)) {
+        const auto azimuth=sphereHeading.Update(direct,camera ? camera->bearing : AnchorHeading{},now);
+        auto sphere=Attitude::Resolve(east,south,azimuth.angle,direction.target,z);
+        if (!sphere) { arrowAt=fadeAt={}; return visible; }
+        if (!sphere->angles.verticalOnly) sphere->bearingOpacity=azimuth.opacity;
+        const auto displayPitch=globeMotion.Update(*sphere,
+            camera ? std::optional<double>(camera->pitch) : std::nullopt,now);
+        const float dtGlobe=fadeAt==Clock::time_point{} ? -1.f : std::chrono::duration<float>(now-fadeAt).count();
+        const auto mix=verticalFade.Update(*sphere,dtGlobe);
         fadeAt=now;
-        Attitude::Paint(painter,layout,*sphere,
-            camera ? std::optional<double>(camera->pitch) : std::nullopt,mix);
-        return false; // The return value counts only world anchors.
+        Attitude::PaintOverlay(painter,layout,*sphere,displayPitch,mix,&globeBank,dtGlobe);
+        return visible; // The return value counts only world anchors.
     }
     fadeAt={};
     if (!ShowArrow(mode,visible)) {

@@ -884,6 +884,7 @@
                             <ComboBoxItem Content="{loc:Localized Source='同时显示'}" />
                             <ComboBoxItem Content="{loc:Localized Source='混合显示'}" />
                             <ComboBoxItem Content="{loc:Localized Source='三维球形导航'}" />
+                            <ComboBoxItem Content="{loc:Localized Source='三维球形导航＋锚点'}" />
                         </ComboBox>
                     </Grid>
                 </Border>

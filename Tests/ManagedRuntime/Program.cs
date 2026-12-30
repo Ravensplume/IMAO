@@ -244,14 +244,14 @@ try
     var profileStore = new RuntimeConfigurationStore(configPath);
     Check(new RuntimeConfiguration().DirectionMode == 0 && profileStore.Read().DirectionMode == 0,
         "新安装和旧配置默认关闭导航提示");
-    foreach (var mode in new[] { 1, 2, 3, 4, 5, 0 })
+    foreach (var mode in new[] { 1, 2, 3, 4, 5, 6, 0 })
     {
         profileStore.Update(old => old with { DirectionMode = mode });
         var saved = new RuntimeConfigurationStore(configPath).Read();
         Check(saved.DirectionMode == mode && Equals(saved.ToPayload()["directionMode"], mode),
             $"导航提示模式 {mode} 持久化并同步到核心");
     }
-    foreach (var invalid in new[] { -1, 6, int.MaxValue })
+    foreach (var invalid in new[] { -1, 7, int.MaxValue })
     {
         bool rejected = false;
         try { new RuntimeConfiguration { DirectionMode = invalid }.Validate(); }
@@ -379,7 +379,7 @@ try
         await using var core = new CoreHostService(Path.GetFullPath(args[0]), new RuntimeConfigurationStore(Path.Combine(root, "runtime.json")), new LocalItemFilter(Path.Combine(root, "host-filters.json"), legacy));
         await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => core.EnsureStartedAsync()));
         Check(core.IsConnected, "concurrent startup connects one session");
-        foreach (var mode in new[] { 1, 2, 3, 4, 5, 0 })
+        foreach (var mode in new[] { 1, 2, 3, 4, 5, 6, 0 })
         {
             Check(await core.ConfigureAsync(directionMode: mode), $"core accepts navigation mode {mode}");
             for (var i = 0; i < 60 && core.Status.DirectionMode != mode; ++i) await Task.Delay(50);

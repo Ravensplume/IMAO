@@ -111,6 +111,41 @@ struct Plate {
     }
 };
 
+// Keep the plate from spinning about its own axis as its tip crosses
+// the line of sight. Only bank is limited, never the pointing direction.
+struct GlobeBank {
+    Vec previous{};
+    Plate Update(const Frame& frame,float dt) {
+        Plate p(frame);
+        const auto w=p.width,n=p.normal;
+        const float r=std::hypot(p.axis.x,p.axis.y);
+        constexpr float pi=std::numbers::pi_v<float>;
+        // The two wings are symmetric. Pick the closest of the two rolls
+        // and use screen horizontal at the singular end-on pose.
+        const float endWeight=std::clamp((.36f-r)/.28f,0.f,1.f);
+        const float target=endWeight*endWeight*(3-2*endWeight)*
+                           std::remainder(std::atan2(n.x,w.x),pi);
+        const float a=previous.dot(w),b=previous.dot(n);
+        float angle=target;
+        if(dt>0 && dt<.15f && a*a+b*b>.01f) {
+            const float from=std::atan2(b,a);
+            const float error=std::remainder(target-from,pi);
+            const float limit=dt*float(420*rad);
+            angle=from+std::clamp(error*(-std::expm1(-dt/.038f)),-limit,limit);
+        }
+        const float c=std::cos(angle),s=std::sin(angle);
+        p.width=w*c+n*s;
+        p.normal=n*c+w*(-s);
+        if(p.normal.z>0) {
+            p.normal=p.normal*(-1);
+            p.width=p.width*(-1);
+        }
+        p.centerOffset=std::max(p.centerOffset,2.f*std::max(0.f,1.f+8*p.normal.z));
+        previous=p.width;
+        return p;
+    }
+};
+
 template<class P>
 void DrawVector(P& p,Layout layout,const Frame& frame) {
     W::Draw(p,layout,Plate(frame),W::gold);
@@ -172,6 +207,12 @@ struct Faded {
     float opacity;
     int alpha(int a) const { return int(a*opacity+.5f); }
     void Line(Point a,Point b,unsigned rgb,int o,float w) {p.Line(a,b,rgb,alpha(o),w);}
+    void Caption(Point a,const std::string& text,float s,unsigned rgb,float o) {
+        p.Caption(a,text,s,rgb,o*opacity);
+    }
+    void Readout(Point a,const std::string& text,float size,unsigned rgb,float width,float o) {
+        p.Readout(a,text,size,rgb,width,o*opacity);
+    }
     void Disc(Point a,float r,unsigned rgb,int o) {p.Disc(a,r,rgb,alpha(o));}
     void Rim(Point a,float r,unsigned rgb,int o,float w) {p.Rim(a,r,rgb,alpha(o),w);}
     template<size_t N>
@@ -236,6 +277,7 @@ inline std::string Sector(const SphereCue& cue) {
     using DisplayLanguage::Choose;
     if (!cue.bearing) return cue.angles.verticalOnly?Choose("附近","Nearby"):Choose("定位中","Seeking");
     if (cue.angles.verticalOnly) return cue.angles.vertical>0?Choose("正上方","Above"):Choose("正下方","Below");
+    if (cue.bearingOpacity<.7f) return Choose("方位暂估","Estimated");
     const auto zone=int(std::lround(std::remainder(cue.angles.yaw,2*std::numbers::pi)/(45*rad)));
     switch(zone) {
         case 0: return Choose("前方","Ahead");
@@ -270,17 +312,27 @@ inline Data Describe(const SphereCue& cue,float blend) {
 
 template<class P>
 void Paint(P& p,Layout l,const SphereCue& cue,std::optional<double> pitchDegrees,
-           std::optional<float> fade=std::nullopt) {
-    const bool tracked=cue.deltaZ && pitchDegrees && std::isfinite(*pitchDegrees) && std::abs(*pitchDegrees)<70;
+           std::optional<float> fade=std::nullopt,GlobeBank* bank=nullptr,float dt=0) {
+    // GlobeMotion already gates new pitch samples on reliable height.
+    // During a brief height gap only its easing back to level may remain.
+    const bool tracked=pitchDegrees && std::isfinite(*pitchDegrees) && std::abs(*pitchDegrees)<70;
     const Frame frame(cue.angles.yaw,cue.angles.pitch,tracked ? *pitchDegrees*rad : 0);
     const Display g{l};
     const float s=l.scale;
     const float blend=fade ? *fade : VerticalBlend(cue);
+    if (bank && (!cue.bearing || blend>=1)) *bank={};
     if (blend<1) {
         Faded<P> regular{p,1-blend};
         DrawGlobe(regular,l,frame);
-        if (cue.bearing) DrawVector(regular,l,frame);
-        else regular.Rim(l.center,3.5f*s,pearl,180,1.2f*s);
+        if (cue.bearing) {
+            Faded<P> pointer{p,(1-blend)*cue.bearingOpacity};
+            if (bank) W::Draw(pointer,l,bank->Update(frame,dt),W::gold);
+            else DrawVector(pointer,l,frame);
+        }
+        if (!cue.bearing || cue.bearingOpacity<1) {
+            const float strength=cue.bearing ? 1-cue.bearingOpacity : 1.f;
+            regular.Rim(l.center,3.5f*s,pearl,int(180*strength),1.2f*s);
+        }
     }
     if (blend>0) {
         Faded<P> marks{p,blend};
@@ -300,5 +352,12 @@ void Paint(P& p,Layout l,const SphereCue& cue,std::optional<double> pitchDegrees
     p.Readout(g.at(0,86),d.detail,13*s,gold,123*s,opacity);
     if(!tracked && cue.bearing && cue.deltaZ)
         p.Readout(g.at(0,-65),DisplayLanguage::Choose("水平参考","LEVEL REF"),10*s,pearl,84*s,opacity);
+}
+
+template<class P>
+void PaintOverlay(P& painter,Layout l,const SphereCue& cue,std::optional<double> pitch,
+                  std::optional<float> fade=std::nullopt,GlobeBank* bank=nullptr,float dt=0) {
+    Faded<P> overlay{painter,.90f};
+    Paint(overlay,l,cue,pitch,fade,bank,dt);
 }
 } // namespace DirectionHud::Attitude

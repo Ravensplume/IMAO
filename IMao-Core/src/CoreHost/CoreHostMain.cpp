@@ -619,7 +619,7 @@ bool ApplyConfigure(const json& command) {
     const auto bar = boolean("statusBarEnabled");
     const auto mapBar = boolean("mapStatusBarEnabled");
     const auto ball = boolean("statusBallEnabled");
-    const auto directionMode = integer("directionMode", 0, static_cast<int>(DirectionHud::Mode::Sphere));
+    const auto directionMode = integer("directionMode", 0, static_cast<int>(DirectionHud::Mode::SphereAnchor));
     const auto autoReplan = boolean("autoReplanEnabled");
     const auto gapFill = boolean("gapFillModeEnabled");
     const auto completionRange = integer("completionRangePixels", NearbySelection::MinimumRangePixels, NearbySelection::MaximumRangePixels);

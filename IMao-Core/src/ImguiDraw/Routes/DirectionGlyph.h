@@ -12,6 +12,16 @@ inline Layout Place(int width, int height) {
     return {{width * .5f, height * .28f}, std::max(.8f, std::min(width/1920.f, height/1080.f))};
 }
 
+// Match the normal two-line map status bar even when it is hidden:
+// 18 top + 43 body + 14 second line. Leave room for the reference label.
+inline Layout PlaceSphere(int width,int height,float mapScale,float visibleBarBottom) {
+    const auto base=Place(width,height);
+    const float s=.75f*base.scale;
+    const float barScale=std::min({mapScale,width/500.f,height/250.f});
+    const float top=std::max(75.f*barScale,visibleBarBottom)+12.f*base.scale;
+    return {{base.center.x,std::min(top+72.f*s,height-98.f*s)},s};
+}
+
 // A hollow marker keeps the object visible. The small dot at its foot is the
 // projected position; the distance stays above the silhouette.
 template<class Painter>

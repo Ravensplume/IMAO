@@ -6,7 +6,7 @@
 
 namespace DirectionHud {
 // Values are shared with the settings page and the configure command.
-enum class Mode { Off, Arrow, Anchor, Both, Hybrid, Sphere };
+enum class Mode { Off, Arrow, Anchor, Both, Hybrid, Sphere, SphereAnchor };
 // A valid route sample keeps acquisition alive even when neither glyph
 // was painted. In particular, the first OCR fix cannot draw an anchor yet.
 class RouteContinuity {
@@ -34,8 +34,11 @@ public:
 inline std::atomic<Mode> configuredMode{Mode::Off};
 inline Mode CurrentMode() { return configuredMode.load(std::memory_order_relaxed); }
 inline void SetMode(Mode mode) { configuredMode.store(mode,std::memory_order_relaxed); }
+constexpr bool UsesSphere(Mode mode) {
+    return mode==Mode::Sphere || mode==Mode::SphereAnchor;
+}
 constexpr bool UsesAnchor(Mode mode) {
-    return mode==Mode::Anchor || mode==Mode::Both || mode==Mode::Hybrid;
+    return mode==Mode::Anchor || mode==Mode::Both || mode==Mode::Hybrid || mode==Mode::SphereAnchor;
 }
 constexpr bool ShowArrow(Mode mode, bool anchorVisible) {
     return mode==Mode::Arrow || mode==Mode::Both || (mode==Mode::Hybrid && !anchorVisible);

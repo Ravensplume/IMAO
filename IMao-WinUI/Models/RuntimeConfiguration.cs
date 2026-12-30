@@ -44,7 +44,7 @@ public sealed record RuntimeConfiguration
     // style is meant to show the markers and nothing else unless the player asks for the state to be
     // visible in game.
     public bool StatusBallEnabled { get; init; }
-    // 0 关闭，1 仅箭头，2 仅锚点，3 同时显示，4 混合显示，5 三维球形导航。
+    // 0 关闭，1 仅箭头，2 仅锚点，3 同时显示，4 混合显示，5 三维球形导航，6 三维球形导航加锚点。
     public int DirectionMode { get; init; }
     public bool AutoReplanEnabled { get; init; }
     public bool GapFillModeEnabled { get; init; }
@@ -98,7 +98,7 @@ public sealed record RuntimeConfiguration
 
     public void Validate()
     {
-        if (DirectionMode is < 0 or > 5) throw new ArgumentException(UiText.Get("请选择有效的导航提示方式。"));
+        if (DirectionMode is < 0 or > 6) throw new ArgumentException(UiText.Get("请选择有效的导航提示方式。"));
         if (MinimapStatusScalePercent is < 50 or > 200) throw new ArgumentException(UiText.Get("MinimapStatus 缩放倍率必须在 50–200% 之间"));
         if (MapStatusScalePercent is < 50 or > 200) throw new ArgumentException(UiText.Get("MapStatus 缩放倍率必须在 50–200% 之间"));
         if (ToolsScalePercent is < 50 or > 200) throw new ArgumentException(UiText.Get("Tools 缩放倍率必须在 50–200% 之间"));
